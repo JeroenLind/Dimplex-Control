@@ -2,7 +2,7 @@
 
 This file describes **how** the registers were deciphered: which dumps, which comparisons and which measurements. The result (what each register does) is in `register-map.md`.
 
-Status: 27 November 2026 (section 11); sections 1 to 7: based on register dumps 01 to 16 (14 and 15 Oct), the sniffs of the remote (13 and 17 Oct) and the bridge's status log (17 Oct). Dump file names are in Dutch as originally created (`Referentie` = reference, `HaardLichtAan` = fireplace light on, `HeaterAan` = heater on, `HoogVermogen` = high power).
+Status: 4 December 2026 (section 12); sections 1 to 7: based on register dumps 01 to 16 (14 and 15 Oct), the sniffs of the remote (13 and 17 Oct) and the bridge's status log (17 Oct). Dump file names are in Dutch as originally created (`Referentie` = reference, `HaardLichtAan` = fireplace light on, `HeaterAan` = heater on, `HoogVermogen` = high power).
 
 ## 1. Sources and caveats
 
@@ -296,3 +296,20 @@ Source: history export, local time (UTC+1). Mode *Room sensor (MQTT)*, bridge se
 **To check:** a run with setpoint 18 (fireplace 20) with the power meter. At which `0x0055` does the element cut out now, and what share of the time is it on? The relation between the fireplace setpoint and the cut-out temperature is not known, so 2 °C may turn out to be too little.
 
 Separate from this: *Low water* was on from 12:43:06 to 12:45:02.
+
+## 12. Heater switched off by the fireplace, 4 Dec (status log)
+
+Source: status log of the bridge (`/csv`), 06:43:43 to 06:56:58 local time (uptime 223370 to 224165 s), heater power low, fireplace setpoint 20 °C, flame level F1, flame effect on. The owner was nearby and **heard the fireplace switch off**; a chair stood in front of the fireplace and blocked the air flow. Internal temperature seen in the debug log was "high".
+
+**Observed**
+
+- `0x0055` rose from 25.4 °C (06:43:43) to a peak of **27.0 °C** (06:53:19) and had fallen back to 26.7 °C at the end. That is 5.4 to 7 °C above the fireplace setpoint, so the element was most likely cycling off already; the sensor is in the air next to the heater and the blocked air flow keeps it warm (compare section 11).
+- At **06:56:58** the row reads `heater off` and setpoint `0` (before: `on` and `20`), with the effect still `on`. The internal temperature was 26.7 °C, so **not higher than 20 minutes before**.
+- `0x003c` stayed at about 990 to 1050 (water fine, so not a low water event), `0x0063` stayed at `003a`, and `0x0051` flipped between `0100` and `0101` as always. `0x0026`, `0x0036` and `0x0024` stayed `00`, `0000`, `00`. The log has **no register that changes at the trip** besides heater mode and setpoint.
+- The last row before the trip is from 06:56:46 and the trip row from 06:56:58, so the fall-back took place within about 12 s (rows are only written on a change or once a minute).
+
+**Conclusion** (inferred): the fireplace's own protection switched the heater off (what triggers it is not known; it does not seem to be the sensor behind `0x0055`, which read only 26.7 °C) and the fireplace then reset its heater mode and setpoint, as it does when the heater is switched off with the remote. The cause is not reported in any register we read, and the internal temperature at the trip was lower than the normal cut-out region, so a temperature limit cannot detect it. The bridge therefore detects the **unexpected fall-back of the heater mode with the effect on** (design.md section 5.9).
+
+**To check**
+- Whether the same fall-back with the same signature occurs after the notice is built (a second log). A log row with a trip would show `heater off` / setpoint `0` with the effect `on`, matching the log line `[trip]` in the bridge log.
+- The trip of 28 Nov ("heater switched off before the room was warm") may have been the same event; the log of that day was not checked for this signature.

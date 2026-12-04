@@ -75,6 +75,7 @@
 #include <NimBLECppVersion.h>      // NIMBLE_CPP_VERSION_MAJOR/MINOR/PATCH: version of the NimBLE-Arduino library
 #endif
 #include "waterwatch.h"      // low water detection on register 0x003c (plain C++, tested on a PC)
+#include "heatertrip.h"      // heater switched off by the fireplace itself, e.g. over-temperature (plain C++, tested on a PC)
 #include "schedule.h"        // weekly program: rules, validation, due moments (plain C++, tested on a PC)
 
 // =====================================================================================================
@@ -206,6 +207,7 @@ struct SharedState {
   uint8_t regControl[2], regHeater[2], regHeaterPower, flameLevel, volume, regTemperature[3], regUnknown3c[3], regUnknown63[2];
   uint8_t regExtra51[2], regExtra26, regExtra36[2], regExtra24;   // registers we only watch (not understood yet)
   bool lowWater;                             // the mist maker is dry (waterwatch.h)
+  bool heaterTrip; int heaterTripTempTenths, heaterTripSetpoint;   // the fireplace switched the heater off by itself (heatertrip.h)
   int connectFailures, connectError;         // failed connect attempts since the last success, and the error code of the last one
   FireplaceIdent ident;                      // model, firmware, serial (kept after a disconnect)
   bool hasSound;                             // setting: this fireplace has a sound effect (Volume and Sound are offered)
@@ -458,6 +460,7 @@ static FireplaceIdent g_ident = {};               // written by bleTask
 static volatile int g_connectFailures = 0, g_connectError = 0;   // bleTask writes; shown on the Main page while connecting
 static volatile bool g_hasSound = false;          // flash key "sound": Volume and Sound are only offered when this is set (default off)
 static WaterWatch g_waterWatch = {};            // low water detection on 0x003c (bleTask only)
+static HeaterTrip g_heaterTrip = {};                  // heater switched off by the fireplace itself (bleTask only)
 
 // ---- weekly program (docs/design.md section 5.7). The rules are owned by loop(); mqttTask only reads g_programOn. ----
 static ScheduleRule g_rules[SCHEDULE_MAX_RULES];
@@ -512,6 +515,7 @@ static void publishSnapshot() {
   memcpy(s.regControl, g_regControl, 2); memcpy(s.regHeater, g_regHeater, 2); memcpy(s.regTemperature, g_regTemperature, 3);
   memcpy(s.regUnknown3c, g_regUnknown3c, 3); memcpy(s.regUnknown63, g_regUnknown63, 2);
   memcpy(s.regExtra51, g_regExtra51, 2); s.regExtra26 = g_regExtra26; memcpy(s.regExtra36, g_regExtra36, 2); s.regExtra24 = g_regExtra24; s.lowWater = g_waterWatch.lowWater;
+  s.heaterTrip = g_heaterTrip.tripped; s.heaterTripTempTenths = g_heaterTrip.tripTempTenths; s.heaterTripSetpoint = g_heaterTrip.tripSetpoint;
   s.regHeaterPower = g_regHeaterPower; s.flameLevel = g_flameLevel; s.volume = g_volume; s.ident = g_ident; s.hasSound = g_hasSound; s.connectFailures = g_connectFailures; s.connectError = g_connectError; s.setpoint = g_setpoint;
   strlcpy(s.configuredAddress, cfg_fireplaceAddress, sizeof(s.configuredAddress)); strlcpy(s.passkeyText, cfg_passkeyText, sizeof(s.passkeyText));
   memcpy(s.scan, g_scanEntries, sizeof(g_scanEntries)); s.scanCount = g_scanCount; s.scanning = g_scanning; s.scanFinishedMs = g_scanFinishedMs;
@@ -638,7 +642,7 @@ class FireplaceClientCallbacks : public NimBLEClientCallbacks {
     // pointer that turns null under its hands crashes it (LoadProhibited). bleTask replaces them at the next connection,
     // and every access goes through readRegister()/writeRegister(), which refuse to work while the link is down.
     g_bleConnected = g_blePaired = g_bleReady = g_initSent = false;
-    g_clockSet = false; g_registersRead = false; g_limitsRead = false; waterWatchReset(g_waterWatch);
+    g_clockSet = false; g_registersRead = false; g_limitsRead = false; waterWatchReset(g_waterWatch); heaterTripReset(g_heaterTrip);
   }
   void onPassKeyEntry(NimBLEConnInfo &info) override { NimBLEDevice::injectPassKey(info, g_passkeyNumber); }
   void onConfirmPasskey(NimBLEConnInfo &info, uint32_t) override { NimBLEDevice::injectConfirmPasskey(info, true); }
@@ -925,6 +929,17 @@ static void logStatusSample() {
     g_lastHistoryLogMs = millis(); if (changed) g_lastTempChangeMs = millis();
   }
 }
+// Did the fireplace switch the heater off by itself (over-temperature protection, docs/design.md section 5.9)? Called at the end of
+// every read. A trip also clears the user's wish for heating, so the bridge thermostat does not start the heater again at once
+// (it would trip again if the air flow is still blocked); the user starts the heating again after removing the cause.
+static void checkHeaterTrip() {
+  bool effectOn = g_regControl[0] != 0, heaterOn = effectOn && (g_regHeater[0] & 0x04) == 0;
+  if (!heaterTripUpdate(g_heaterTrip, effectOn, heaterOn, g_setpoint, heaterTripTempTenths(g_regTemperature), millis())) return;
+  logLine("trip", "heater switched off by the fireplace itself (internal %d.%d C, fireplace setpoint %d C): probably over-temperature",
+          g_heaterTrip.tripTempTenths / 10, abs(g_heaterTrip.tripTempTenths % 10), g_heaterTrip.tripSetpoint);
+  g_thermostatWanted = false; setThermostatState(THERMO_INACTIVE);
+  setMessage("The fireplace switched the heater off by itself (over-temperature?)");
+}
 // Read the registers we use into the g_* state variables. Called every 5 s and after every command.
 // Does not publish anything; publishSnapshot() does that.
 static void readFireplaceState() {
@@ -958,6 +973,7 @@ static void readFireplaceState() {
   if (nTemperature >= 3) { memcpy(g_regTemperature, temperature, 3); logStatusSample(); }
   g_registersRead = true;
   g_lastReadMs = millis();
+  checkHeaterTrip();
 }
 // True when the last read showed the flame effect on (0x0040 not 00).
 static bool flameEffectIsOn() { return g_registersRead && g_regControl[0] != 0; }
@@ -990,6 +1006,7 @@ static bool bleSetFlameEffect(bool on) {
   if (on && flameEffectIsOn()) { setMessage("Flame effect is already on"); return true; }
   if (!g_initSent) sendInitSequence();
   if (!on) { g_thermostatWanted = false; setThermostatState(THERMO_INACTIVE); }     // everything off: nothing left to regulate
+  if (!on) heaterTripExpectOff(g_heaterTrip);
   uint8_t value = on ? 0x06 : 0x00; writeRegister(g_chControl, &value, 1);
   logLine("ble", "flame effect -> %s (0x0040=%02x)", on ? "ON" : "OFF", value);
   setMessage(on ? "Flame effect switched on" : "Fireplace switched off (effect and heater)");
@@ -1027,6 +1044,7 @@ static bool bleSwitchHeaterPhysical(bool on) {
     readUntil([] { return heaterIsOn(); }, 4000, "heater on"); return heaterIsOn();
   }
   if (!flameEffectIsOn() || !heaterIsOn()) { setMessage("Heater is already off"); return true; }
+  heaterTripExpectOff(g_heaterTrip);
   uint8_t value = 0x06; writeRegister(g_chControl, &value, 1);
   logLine("ble", "heater -> OFF (0x0040=06)");
   setMessage("Heater switched off");
@@ -2044,6 +2062,11 @@ static String buildMainLive(const SharedState &s) {
                          ? "<a class='b wait' href='" + setHref("ble=on") + "'>Connected</a> "
                          : choiceButton("Connected", setHref("ble=on"), s.bleEnabled, AW_BLE, 1);
   if (ready && s.lowWater) h += "<p class=msg style='background:#f8d7da'><b>Low water.</b> The mist maker is dry: fill the water tank or check that the mist maker sits in its opening. The fireplace switches the flame effect off by itself.</p>";
+  if (ready && s.heaterTrip) {
+    h += "<p class=msg style='background:#f8d7da'><b>Heater switched off by the fireplace.</b> Probably over-temperature: the internal temperature was ";
+    h += String(s.heaterTripTempTenths / 10) + "." + String(abs(s.heaterTripTempTenths % 10)) + " &deg;C (fireplace setpoint " + String(s.heaterTripSetpoint) + " &deg;C). ";
+    h += "Check that nothing (a chair, a curtain) blocks the air in front of or above the fireplace, then switch the heating on again.</p>";
+  }
   h += "<h3>Bluetooth</h3>" + connectedButton + choiceButton("Released (use remote)", setHref("ble=off"), !s.bleEnabled, AW_BLE, 0);
   h += "<p class=dim>";
   if (!s.bleEnabled)  h += "Released: the original remote can connect. Values below are the last known.";

@@ -127,5 +127,20 @@ int main() {
     CK(pl.find("auto: high, shortfall 1.4 (19.6 / 21)") != std::string::npos && pl.find("manual power ignored: Auto is on") != std::string::npos);
     CK(pl.find("auto: write failed, retry in 30 s") != std::string::npos && pl.find("auto settings refused") != std::string::npos && pl.find("auto settings: on, high 2.5, low 0.7") != std::string::npos);
   }
+  {  // the fireplace switches the heater off by itself (over-temperature): notice on the Main page, no automatic restart
+    g_controlMode = CONTROL_INTERNAL; g_bridgeSetpoint = 20;
+    g_sim.regs[0x0040] = {0x01, 0x01}; g_sim.regs[0x0014] = {0x02, 0x00}; g_sim.regs[0x0018] = {20, 0}; g_sim.regs[0x0055] = {0x01, 26, 7}; g_sim.regs[0x0048] = {0x01};
+    g_setpoint = 20; heaterTripReset(g_heaterTrip); readFireplaceState(); g_thermostatWanted = true;     // (the test unit has no setpoint characteristic: set it directly)
+    publishSnapshot(); handleMainPage(); CK(g_webServer.lastBody.find("switched off by the fireplace") == std::string::npos);
+    g_sim.regs[0x0040] = {0x06, 0x01}; g_sim.regs[0x0014] = {0x06, 0x00}; g_sim.regs[0x0018] = {0, 0};                  // the fireplace falls back to heater off
+    readFireplaceState(); CK(!g_heaterTrip.tripped);                                                                    // one reading is not enough
+    readFireplaceState(); CK(g_heaterTrip.tripped && !g_thermostatWanted);                                              // the wish is cleared: no restart
+    publishSnapshot(); handleMainPage();
+    CK(g_webServer.lastBody.find("Heater switched off by the fireplace") != std::string::npos && g_webServer.lastBody.find("26.7 &deg;C (fireplace setpoint 20 &deg;C)") != std::string::npos);
+    g_sim.regs[0x0040] = {0x01, 0x01}; g_sim.regs[0x0014] = {0x02, 0x00}; g_sim.regs[0x0018] = {20, 0}; readFireplaceState();   // started again: notice gone
+    publishSnapshot(); handleMainPage(); CK(!g_heaterTrip.tripped && g_webServer.lastBody.find("switched off by the fireplace") == std::string::npos);
+    { size_t before = g_sim.writes; Command c = { CMD_FLAME_EFFECT, 0, SOURCE_WEB }; executeCommand(c); (void) before; }       // our own switch-off is not a trip
+    readFireplaceState(); readFireplaceState(); CK(!g_heaterTrip.tripped);
+  }
   printf("model test: %d failed\n", fails); return fails;
 }

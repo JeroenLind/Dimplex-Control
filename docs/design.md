@@ -79,6 +79,20 @@ Status: **built (section 5.8); tested on a PC only, not yet on the fireplace.** 
 
 No open points remain for the requirements. The design is in section 5.8.
 
+### Requirements: heater switched off by the fireplace (over-temperature notice)
+
+Status: **built (section 5.9); tested on a PC with the log of 4 Dec, not yet on the fireplace.** On 4 Dec 2026 the fireplace switched the heater off by itself because a chair blocked the air flow. The owner heard it and saw nothing on the web page. The notice works like the *Low water* notice (section 5.6). The requirements below were agreed with the owner.
+
+| # | Requirement |
+|---|---|
+| T1 | When the fireplace switches the heater off **by itself** (not by the user, the weekly program, the thermostat of the bridge or a switch-off of the whole fireplace), the **Main page** shows a red notice, in the same place and style as the *Low water* notice. |
+| T2 | The notice says that the fireplace switched the heater off, that the cause is probably **over-temperature**, the **internal temperature and the fireplace setpoint** at that moment, and what to check (nothing blocking the air in front of or above the fireplace) before switching the heating on again. The cause is *probably* over-temperature, because the fireplace gives no reason (section 5.9). |
+| T3 | The notice **stays** until the heater is on again or the fireplace is switched off (the owner has then dealt with it). It also ends when the Bluetooth link goes down and is rebuilt. It does not depend on a temperature, because the temperature at the trip was low (26.7 °C). |
+| T4 | The bridge must **not start the heater again by itself** after such a switch-off (in a bridge control mode the thermostat would do so within a second, and the fireplace would trip again). The user's wish for heating is cleared; the user switches the heating on again by hand. |
+| T5 | A single odd reading must not raise the notice: the off state must be seen in two readings in a row. |
+| T6 | The event is written to the **log** (tag `trip`) with the temperature and the setpoint, and a short message is shown on the page. |
+| T7 | Not required (possible later): a Home Assistant entity like *Low water*. |
+
 ### Non-goals
 - No cloud connection. Everything stays on the local network.
 - No support for several fireplaces per bridge.
@@ -306,7 +320,7 @@ One file, `Dimplex-Control.ino`, in numbered sections:
 | 8. LEDs | `ledTask` |
 | 9. Setup | Setup portal, `setup()`, `loop()` |
 
-Three more files in the same folder: `icons.h` holds the app icons as PNG byte arrays, `waterwatch.h` holds the low water detection (section 5.6, also plain C++, tested by `test/waterwatch_test.cpp`), `schedule.h` holds the weekly program (section 5.7, plain C++, tested by `test/schedule_test.cpp`), and `thermostat.h` holds the types and the decision logic of the temperature control (section 5.5). `thermostat.h` is plain C++ without Arduino calls, so `test/thermostat_test.cpp` can test it on a PC.
+Four more files in the same folder: `icons.h` holds the app icons as PNG byte arrays, `waterwatch.h` holds the low water detection (section 5.6, also plain C++, tested by `test/waterwatch_test.cpp`), `heatertrip.h` holds the detection of a heater that the fireplace switched off by itself (section 5.9, plain C++, tested by `test/heatertrip_test.cpp`), `schedule.h` holds the weekly program (section 5.7, plain C++, tested by `test/schedule_test.cpp`), and `thermostat.h` holds the types and the decision logic of the temperature control (section 5.5). `thermostat.h` is plain C++ without Arduino calls, so `test/thermostat_test.cpp` can test it on a PC.
 
 All types (`struct`, `enum`) are defined above the first function. The Arduino IDE inserts automatic function prototypes before the first function, so a type defined after it breaks the build with errors like "does not name a type".
 
@@ -538,6 +552,29 @@ There is no minimum time between changes (H5). Switching Auto on with the shortf
 
 ---
 
+### 5.9 Heater switched off by the fireplace (over-temperature)
+Implements requirements T1 to T7. The fireplace has a protection that switches the heater off when it gets too hot (for example when a chair blocks the air flow). It reports **no reason**: there is no register that says "over-temperature" (`0x0051`, `0x0026`, `0x0036` and `0x0024` did not change at the trip, experiments.md section 12). What can be seen is that the *mode* of the heater falls back to off: `0x0040` goes from `01` to `06` and the setpoint `0x0018` to 0, while the flame effect stays on.
+
+**Why not a temperature limit.** The first idea was "internal temperature above some limit". The log of 4 Dec shows the trip at an internal temperature of only **26.7 °C** (setpoint 20 °C), and the normal thermostat of the fireplace cuts the *element* at about 25 °C without touching the heater mode (experiments.md section 11). A limit high enough to avoid false alarms would never have fired, so the signal is the unexpected fall-back of the mode.
+
+**Detection** (`heatertrip.h`, `heaterTripUpdate()`, called at the end of every `readFireplaceState()` by `checkHeaterTrip()` in the sketch):
+- A trip is: the heater was seen **on**, the flame effect is still **on**, and the heater is seen **off** in 2 consecutive readings (T5), while the bridge did not ask for it.
+- **The bridge asking for it:** `heaterTripExpectOff()` is called just before the two places that write "heater off" or "everything off" (`bleSwitchHeaterPhysical(false)`, which is also used by the thermostat, the weekly program and the fail-safe, and `bleSetFlameEffect(false)`). The flag is dropped as soon as the heater is seen on again, so a switch-off that never happened cannot hide a later trip.
+- **Not a trip:** the flame effect goes off with the heater (low water, standby, switched off by the user); the first readings after a (re)connect, because nothing has been seen "on" yet; a heater that was never on.
+- **One event, one trip:** after the detection the state is *latched* (`tripped`) and the detection waits for the heater to be on again.
+
+**Reaction.** `checkHeaterTrip()` writes the log line `[trip] heater switched off by the fireplace itself (internal 26.7 C, fireplace setpoint 20 C): probably over-temperature`, leaves the page message "The fireplace switched the heater off by itself (over-temperature?)" and **clears the user's wish for heating** (`g_thermostatWanted`, the same as switching the heating off), so the thermostat of the bridge does not start the heater again (T4). The user switches the heating on again when the cause is removed.
+
+**End of the notice (T3).** The state is cleared when the heater is seen on, when the flame effect is off, and when the Bluetooth link goes down (`onDisconnect` calls `heaterTripReset()`).
+
+**Web page.** `publishSnapshot()` copies `tripped`, the temperature (tenths) and the setpoint at the trip to the shared state. `buildMainLive()` shows, directly above the Bluetooth block and below the *Low water* notice, a red notice: *Heater switched off by the fireplace. Probably over-temperature: the internal temperature was 26.7 °C (fireplace setpoint 20 °C). Check that nothing (a chair, a curtain) blocks the air in front of or above the fireplace, then switch the heating on again.*
+
+**Limits.** The cause cannot be seen, so the text says "probably". Another reason for a fall-back of the mode while the effect stays on (for example a switch-off with the original remote after the link was released and retaken within one poll) would give the same notice; the remote cannot connect while the bridge holds the link, so this is unlikely. Home Assistant gets no entity yet (T7).
+
+**Tests.** `test/heatertrip_test.cpp` replays the situation of 4 Dec (heater on, fall-back at 26.7 °C, two readings needed, reported once, cleared when the heater is on again) and covers: effect off, an off asked for by the bridge, a stale "expected off", a reconnect with the heater off, one odd reading. `test/model_test.cpp` (stubs) checks the notice on the Main page with the temperature and setpoint, that the wish is cleared, that the notice disappears when the heater is on, and that a switch-off by the bridge is not a trip.
+
+---
+
 ## 6. Key flows
 
 ### 6.1 Boot
@@ -642,6 +679,8 @@ A confirmation page, then the BLE task releases the link, clears the `cfg` names
 | Decision logic in `thermostat.h` | It has no hardware calls, so the hysteresis and the fail-safe are tested on a PC. |
 | Web Heating On starts the flame effect first | One press starts the heating. The web page sends `CMD_HEATER` with argument 2 (on, flame effect first); `bleSetHeater()` then switches the effect on, waits for the fireplace to confirm it and continues. The separate Flame effect and Heating buttons stay for doing it step by step. MQTT keeps the old rule so an automation never turns the flame on by surprise. |
 | Same raw registers in all three places | The raw MQTT sensor, the Debug page and the CSV log only show registers that are not understood yet: `0x003c`, `0x0063`, and `0x0051`, `0x0026`, `0x0036`, `0x0024`, which are only watched (for example to compare `0x0051` with a power meter). Registers that are understood have their own entity or column (the CSV keeps the decoded columns: temperature, effect, heater, power, setpoint, flame level). A CSV row is also written when `0x0063`, `0x0051`, `0x0026`, `0x0036` or `0x0024` changes, or `0x003c` crosses the wet/dry limit, so an empty tank and every flip of the watched registers are visible in the log. |
+| Heater trip = unexpected fall-back of the heater mode, not a temperature | At the trip of 4 Dec the internal temperature was only 26.7 °C, below what the normal thermostat reaches, so no temperature limit can tell it apart. The mode falls back to off with the effect still on and nobody asked for it: that is the signal (section 5.9). |
+| Heater is not started again after a trip | In a bridge mode the thermostat would restart the heater within a second, and with the air flow still blocked the fireplace would trip again and again. The wish is cleared; the user decides when it is safe. |
 | Low water from `0x003c`, with a delay | A lift of the mist maker or a bubble on the disc must not raise an alarm, and putting the disc back can take a few tries, so on needs 10 s and off needs 15 s. The 0x0040 register does not show the shortage, `0x003c` does. |
 | Heater switch = wish in bridge modes | The element is off for part of the time; if the switch followed the element, Home Assistant would flip the switch off every cycle. The real state of the element is published separately on `dimplex/heater_element/state`. |
 | Fail-safe turns the heater off, not the whole fireplace | The flame effect is harmless; only the heating depends on a sensor value. |
@@ -666,6 +705,7 @@ A confirmation page, then the BLE task releases the link, clears the `cfg` names
 | NTP not yet available | The clock write is postponed and retried every 2 s. |
 | No room temperature (room sensor mode) | No valid value for the time-out: the heater is switched off, the page and Home Assistant show "no room temperature". A new valid value restarts the heating by itself while the user's wish is still on. |
 | Heater switch not confirmed (bridge mode) | The thermostat tries again after 30 s instead of every second. |
+| Heater switched off by the fireplace | Red notice on the Main page (probably over-temperature), log line `trip`, the wish for heating is cleared so the heater is not started again by itself; the user switches it on again (section 5.9). |
 | Watchdog | Every task loop yields, so the watchdog is not starved. |
 
 ---
@@ -687,6 +727,7 @@ Dimplex Control is meant for a trusted home network. Known limits:
 
 - **Simulation on a PC.** The sketch is compiled with `g++ -Wall -Wextra` against stub versions of the Arduino, WiFi, WebServer, NimBLE, PubSubClient and related headers, with a simulated fireplace (optionally slow to report changes), a simulated broker and a simulated web client. About 90 checks cover: command execution and ordering, the web pages and live block, button feedback, fireplace selection and validation, factory reset, MQTT discovery and commands, the echo without flicker against a fireplace that needs 1.5 s, the deadband, Bluetooth release and resume, the LED states, a broker that does not answer, a lost BLE link in the middle of a command, and the crash diagnostics (previous session log, restart reason, planned restart, health sensors) and the Wi-Fi watchdog (with shortened delays).
 - **Unit test of the low water detection.** `test/waterwatch_test.cpp` replays the empty-tank test of 10 Nov (on, bounce while putting the mist maker back, off) and tests single odd readings, `0xffff`, start-up and standby: `g++ -std=c++17 -Wall -Wextra -I Dimplex-Control test/waterwatch_test.cpp -o waterwatch_test && ./waterwatch_test`.
+- **Unit test of the heater trip detection.** `test/heatertrip_test.cpp` (section 5.9): `g++ -std=c++17 -Wall -Wextra -I Dimplex-Control test/heatertrip_test.cpp -o heatertrip_test && ./heatertrip_test`. The notice on the Main page is checked in `test/model_test.cpp`.
 - **Unit test of the weekly program.** `test/schedule_test.cpp` tests `schedule.h` (see section 5.7); `test/program_test.cpp` tests the planner and the page handlers in the sketch with the PC stubs (build line in the file).
 - **Unit test of the automatic heater power.** `test/thermostat_test.cpp` also tests `decideAutoPower()` and the limit validation (section 5.8); `test/model_test.cpp` tests the settings, the ignored manual commands, the page and the switching in the sketch with the PC stubs.
 - **Unit test of the thermostat.** `test/thermostat_test.cpp` tests `thermostat.h` without stubs (hysteresis for both sensors, start rule, fail-safe and recovery, settings validation, parsing of MQTT payloads): `g++ -std=c++17 -Wall -Wextra -I Dimplex-Control test/thermostat_test.cpp -o thermostat_test && ./thermostat_test`.
@@ -700,6 +741,7 @@ Dimplex Control is meant for a trusted home network. Known limits:
 
 | Topic | Notes |
 |---|---|
+| Over-temperature notice | The cause of a switch-off by the fireplace is not reported, so the notice says "probably". It has been seen once (4 Dec) and not yet tested on the fireplace after the change. Over-temperature is inferred from the owner's observation (a chair blocked the air flow), not from a register. A Home Assistant entity for it is not built (T7). |
 | Back-up thermostat of the fireplace | It can still switch the element off before the room is warm, because the offset of 2 °C has not been verified with a measurement (experiments.md section 11). |
 | Thermostat behaviour | Issue #1 addresses this with the temperature control in the bridge (section 5.5). In one measured run the heating element kept running while the internal sensor (`0x0055`) was 1.2 °C above the setpoint. The history of 27 Nov indicates that the fireplace does regulate on a warm internal reading, with a cut-out some degrees above its setpoint (`experiments.md` section 11). The bridge shows `0x0055` as "internal temperature", not as room temperature. |
 | Radio sharing | Wi-Fi and Bluetooth share the radio on the ESP32. While the bridge scans or connects, web responses can be slower by tens to hundreds of milliseconds. |
